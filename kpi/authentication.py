@@ -1,4 +1,5 @@
 # coding: utf-8
+from allauth.account.adapter import get_adapter
 from django.conf import settings
 from django.template import context_processors
 from django.utils.translation import gettext as t
@@ -10,11 +11,12 @@ from rest_framework.authentication import (
     SessionAuthentication as DRFSessionAuthentication,
     get_authorization_header,
 )
-from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.exceptions import AuthenticationFailed, Throttled
 from oauth2_provider.contrib.rest_framework import OAuth2Authentication as OPOAuth2Authentication
 
 from kobo.apps.audit_log.mixins import RequiresAccessLogMixin
 from kpi.mixins.mfa import MfaBlockerMixin
+from allauth.core.internal import ratelimit
 
 
 class BasicAuthentication(MfaBlockerMixin, DRFBasicAuthentication, RequiresAccessLogMixin):
@@ -35,9 +37,21 @@ class BasicAuthentication(MfaBlockerMixin, DRFBasicAuthentication, RequiresAcces
         return user, creds
 
     def authenticate_credentials(self, userid, password, request=None):
+        cache_key = get_adapter()._get_login_attempts_cache_key(request, username=userid)
+        login_failed_rl_usage = ratelimit.consume(
+            request,
+            app="allauth.account",
+            action="login_failed",
+            key=cache_key,
+            limit_get=True
+        )
+        if not login_failed_rl_usage:
+            raise Throttled
         user, _ = super().authenticate_credentials(
             userid=userid, password=password, request=request
         )
+        if user:
+            login_failed_rl_usage.rollback()
         self.validate_mfa_not_active(user)
         return user, _
 
