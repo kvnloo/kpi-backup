@@ -6,6 +6,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from kobo.apps.kobo_auth.shortcuts import User
+from oauth2_provider.views import TokenView as OPOTokenView
+
 
 
 class TokenView(APIView):
@@ -57,3 +59,11 @@ class TokenView(APIView):
         # actually exists!
         token.delete()
         return Response({}, status=status.HTTP_204_NO_CONTENT)
+
+class OauthTokenView(OPOTokenView):
+    def dispatch(self, request, *args, **kwargs):
+        try:
+            super().dispatch(request, *args, **kwargs)
+        except exceptions.Throttled:
+            return Response({}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+

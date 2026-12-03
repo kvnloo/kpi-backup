@@ -11,6 +11,9 @@ from django.urls import reverse
 from django.utils import timezone
 from freezegun import freeze_time
 from django_digest.test import Client as DigestClient
+from oauth2_provider.models import Application
+from rest_framework import status
+
 from kobo.apps.openrosa.apps.main.models import UserProfile
 
 from kobo.apps.accounts.mfa.tests.utils import (
@@ -201,3 +204,31 @@ class RateLimitTestCase(TestCase):
             do_stuff(PASSWORD)
             response = client.get(reverse('form-list'))
             assert response.status_code == 429
+
+    @override_settings(ACCOUNT_RATE_LIMITS={'login_failed': '1/2m/ip,1/2m/key'})
+    def test_oauth(self):
+        oauth_client = Application.objects.create(
+            authorization_grant_type=Application.GRANT_PASSWORD,
+            user=self.u1,
+            name='Test',
+            client_type=Application.CLIENT_PUBLIC,
+            client_secret='ClientSecret',
+        )
+        header_credentials = base64.b64encode(
+            f'{oauth_client.client_id}:ClientSecret'.encode()
+        ).decode()
+        header = {'HTTP_AUTHORIZATION': f'Basic {header_credentials}'}
+        def make_request_data(password):
+            return {
+                'username': self.u1.username,
+                'password': password,
+                'grant_type': Application.GRANT_PASSWORD,
+            }
+        response = self.client.post(reverse('oauth2_provider:token'), data=make_request_data(PASSWORD), **header)
+        assert response.status_code == status.HTTP_200_OK
+        now = timezone.now()
+        with freeze_time(now):
+            response = self.client.post(reverse('oauth2_provider:token'), data=make_request_data('bad'), **header)
+            assert response.status_code == status.HTTP_400_BAD_REQUEST
+            response = self.client.post(reverse('oauth2_provider:token'), data=make_request_data(PASSWORD), **header)
+            assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS

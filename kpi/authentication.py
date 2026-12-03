@@ -1,23 +1,32 @@
 # coding: utf-8
+import oauthlib.common
 import python_digest
 from allauth.account.adapter import get_adapter
+from allauth.core.internal import ratelimit
 from django.conf import settings
+from django.http import HttpRequest
 from django.template import context_processors
 from django.utils.translation import gettext as t
 from django_digest import HttpDigestAuthenticator
+from oauth2_provider.contrib.rest_framework import (
+    OAuth2Authentication as OPOAuth2Authentication,
+)
+from oauth2_provider.oauth2_validators import OAuth2Validator as OPOAuth2Validator
 from rest_framework.authentication import (
     BaseAuthentication,
-    BasicAuthentication as DRFBasicAuthentication,
-    TokenAuthentication as DRFTokenAuthentication,
+)
+from rest_framework.authentication import BasicAuthentication as DRFBasicAuthentication
+from rest_framework.authentication import (
     SessionAuthentication as DRFSessionAuthentication,
+)
+from rest_framework.authentication import TokenAuthentication as DRFTokenAuthentication
+from rest_framework.authentication import (
     get_authorization_header,
 )
 from rest_framework.exceptions import AuthenticationFailed, Throttled
-from oauth2_provider.contrib.rest_framework import OAuth2Authentication as OPOAuth2Authentication
 
 from kobo.apps.audit_log.mixins import RequiresAccessLogMixin
 from kpi.mixins.mfa import MfaBlockerMixin
-from allauth.core.internal import ratelimit
 
 
 class BasicAuthentication(MfaBlockerMixin, DRFBasicAuthentication, RequiresAccessLogMixin):
@@ -41,8 +50,8 @@ class BasicAuthentication(MfaBlockerMixin, DRFBasicAuthentication, RequiresAcces
         cache_key = get_adapter()._get_login_attempts_cache_key(request, username=userid)
         login_failed_rl_usage = ratelimit.consume(
             request,
-            app="allauth.account",
-            action="login_failed",
+            app='allauth.account',
+            action='login_failed',
             key=cache_key,
             limit_get=True
         )
@@ -74,8 +83,8 @@ class DigestAuthentication(MfaBlockerMixin, BaseAuthentication, RequiresAccessLo
         cache_key = get_adapter()._get_login_attempts_cache_key(request, username=digest_response.username)
         login_failed_rl_usage = ratelimit.consume(
             request,
-            app="allauth.account",
-            action="login_failed",
+            app='allauth.account',
+            action='login_failed',
             key=cache_key,
             limit_get=True
         )
@@ -200,3 +209,42 @@ class OAuth2Authentication(OPOAuth2Authentication, RequiresAccessLogMixin):
         user, creds = result
         self.create_access_log(request, user, 'oauth2')
         return user, creds
+
+
+class OAuthRequestValidator(OPOAuth2Validator):
+    @staticmethod
+    def _django_request_from_oauthlib(oauthlib_request) -> HttpRequest:
+        """
+        Build a minimal Django HttpRequest from an oauthlib request.
+
+        oauthlib passes its own Request object to validate_user; allauth's
+        ratelimit helpers expect a real Django HttpRequest (they call
+        request.get_host() and read request.META['REMOTE_ADDR']).
+        """
+        http_request = HttpRequest()
+        http_request.path = oauthlib_request.uri
+        http_request.method = oauthlib_request.http_method
+        http_request.META = oauthlib_request.headers
+        return http_request
+
+    def validate_user(self, username, password, client, request: oauthlib.common.Request, *args, **kwargs):
+        as_http_request: HttpRequest = self._django_request_from_oauthlib(request)
+        cache_key = get_adapter()._get_login_attempts_cache_key(
+            as_http_request, username=username
+        )
+        login_failed_rl_usage = ratelimit.consume(
+            as_http_request,
+            app='allauth.account',
+            action='login_failed',
+            key=cache_key,
+            limit_get=True,
+        )
+        if not login_failed_rl_usage:
+            raise Throttled
+        valid_user = super().validate_user(
+            username, password, client, request, *args, **kwargs
+        )
+        if valid_user:
+            login_failed_rl_usage.rollback()
+        return valid_user
+
