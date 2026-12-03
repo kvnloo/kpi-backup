@@ -1,4 +1,5 @@
 # coding: utf-8
+import python_digest
 from allauth.account.adapter import get_adapter
 from django.conf import settings
 from django.template import context_processors
@@ -68,8 +69,21 @@ class DigestAuthentication(MfaBlockerMixin, BaseAuthentication, RequiresAccessLo
         auth = get_authorization_header(request).split()
         if not auth or auth[0].lower() != b'digest':
             return None
+        digest_response = python_digest.parse_digest_credentials(
+            request.META['HTTP_AUTHORIZATION'])
+        cache_key = get_adapter()._get_login_attempts_cache_key(request, username=digest_response.username)
+        login_failed_rl_usage = ratelimit.consume(
+            request,
+            app="allauth.account",
+            action="login_failed",
+            key=cache_key,
+            limit_get=True
+        )
+        if not login_failed_rl_usage:
+            raise Throttled
 
         if self.authenticator.authenticate(request):
+            login_failed_rl_usage.rollback()
 
             # If user provided correct credentials but their account is
             # disabled, return a 401

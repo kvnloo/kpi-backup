@@ -10,6 +10,8 @@ from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from freezegun import freeze_time
+from django_digest.test import Client as DigestClient
+from kobo.apps.openrosa.apps.main.models import UserProfile
 
 from kobo.apps.accounts.mfa.tests.utils import (
     activate_mfa_for_user,
@@ -180,4 +182,22 @@ class RateLimitTestCase(TestCase):
             response = self.client.get(reverse('currentuser-detail'), HTTP_AUTHORIZATION=f'Basic {make_stuff('bad')}')
             assert response.status_code == 401
             response = self.client.get(reverse('currentuser-detail'), HTTP_AUTHORIZATION=f'Basic {make_stuff(PASSWORD)}')
+            assert response.status_code == 429
+
+    @override_settings(ACCOUNT_RATE_LIMITS={'login_failed': '1/2m/ip,1/2m/key'})
+    def test_digest_auth(self):
+        user_profile, _ = UserProfile.objects.get_or_create(user=self.u1)
+        client = DigestClient()
+        def do_stuff(password):
+            client.set_authorization(self.u1.username, password, method='Digest')
+        now = timezone.now()
+        do_stuff(PASSWORD)
+        response = client.get(reverse('form-list'))
+        assert response.status_code == 200
+        with freeze_time(now):
+            do_stuff('bad')
+            response = client.get(reverse('form-list'))
+            assert response.status_code == 401
+            do_stuff(PASSWORD)
+            response = client.get(reverse('form-list'))
             assert response.status_code == 429
