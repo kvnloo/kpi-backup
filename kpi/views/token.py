@@ -1,13 +1,13 @@
 # coding: utf-8
+from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
+from oauth2_provider.views import TokenView as OPOTokenView
 from rest_framework import exceptions, status
 from rest_framework.authtoken.models import Token
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from kobo.apps.kobo_auth.shortcuts import User
-from oauth2_provider.views import TokenView as OPOTokenView
-
 
 
 class TokenView(APIView):
@@ -63,7 +63,19 @@ class TokenView(APIView):
 class OauthTokenView(OPOTokenView):
     def dispatch(self, request, *args, **kwargs):
         try:
-            super().dispatch(request, *args, **kwargs)
-        except exceptions.Throttled:
-            return Response({}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+            return super().dispatch(request, *args, **kwargs)
+        except exceptions.Throttled as exc:
+            # imitate drf handling of throttled exception
+            headers = {}
+            if getattr(exc, 'auth_header', None):
+                headers['WWW-Authenticate'] = exc.auth_header
+            if getattr(exc, 'wait', None):
+                headers['Retry-After'] = '%d' % exc.wait
 
+            if isinstance(exc.detail, (list, dict)):
+                data = exc.detail
+            else:
+                data = {'detail': exc.detail}
+            return JsonResponse(
+                data, status=status.HTTP_429_TOO_MANY_REQUESTS, headers=headers
+            )

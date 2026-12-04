@@ -11,7 +11,6 @@ from drf_spectacular.views import SpectacularAPIView
 from markdownx.views import MarkdownifyView
 from rest_framework import status
 from rest_framework.exceptions import server_error
-import oauth2_provider.urls as oauth2_urls
 
 from kobo.apps.accounts.views import (
     HeadlessManageRecoveryCodesView,
@@ -26,7 +25,6 @@ from kpi.utils.spectacular_processing import (
 )
 from kpi.utils.urls import exclude_routes, is_request_for_html, replace_route_views
 from kpi.views.error_pages import render_500_page, render_error_page
-from kpi.views.token import OauthTokenView
 from kpi.views.v1_api_gone import v1_api_gone_view
 from kpi.views.v2.swagger_ui import ExtendedSwaggerUIView
 
@@ -54,11 +52,6 @@ HEADLESS_URLPATTERNS = replace_route_views(
         'mfa:manage_recovery_codes': HeadlessManageRecoveryCodesView,
     },
 )
-
-OAUTH_URLPATTERNS = replace_route_views(oauth2_urls.urlpatterns, {
-    'token': OauthTokenView
-})
-
 
 admin.autodiscover()
 admin.site.login = staff_member_required(admin.site.login, login_url=settings.LOGIN_URL)

@@ -1,8 +1,6 @@
 # coding: utf-8
 import oauthlib.common
 import python_digest
-from allauth.account.adapter import get_adapter
-from allauth.core.internal import ratelimit
 from django.conf import settings
 from django.http import HttpRequest
 from django.template import context_processors
@@ -23,8 +21,11 @@ from rest_framework.authentication import TokenAuthentication as DRFTokenAuthent
 from rest_framework.authentication import (
     get_authorization_header,
 )
-from rest_framework.exceptions import AuthenticationFailed, Throttled
+from rest_framework.exceptions import AuthenticationFailed
 
+from kobo.apps.accounts.throttling import (
+    rate_limit_login_failed,
+)
 from kobo.apps.audit_log.mixins import RequiresAccessLogMixin
 from kpi.mixins.mfa import MfaBlockerMixin
 
@@ -47,21 +48,14 @@ class BasicAuthentication(MfaBlockerMixin, DRFBasicAuthentication, RequiresAcces
         return user, creds
 
     def authenticate_credentials(self, userid, password, request=None):
-        cache_key = get_adapter()._get_login_attempts_cache_key(request, username=userid)
-        login_failed_rl_usage = ratelimit.consume(
-            request,
-            app='allauth.account',
-            action='login_failed',
-            key=cache_key,
-            limit_get=True
-        )
-        if not login_failed_rl_usage:
-            raise Throttled
-        user, _ = super().authenticate_credentials(
-            userid=userid, password=password, request=request
-        )
-        if user:
-            login_failed_rl_usage.rollback()
+        with rate_limit_login_failed(
+            request=request, username=userid
+        ) as rollback_history:
+            user, _ = super().authenticate_credentials(
+                userid=userid, password=password, request=request
+            )
+            if user:
+                rollback_history()
         self.validate_mfa_not_active(user)
         return user, _
 
@@ -79,21 +73,15 @@ class DigestAuthentication(MfaBlockerMixin, BaseAuthentication, RequiresAccessLo
         if not auth or auth[0].lower() != b'digest':
             return None
         digest_response = python_digest.parse_digest_credentials(
-            request.META['HTTP_AUTHORIZATION'])
-        cache_key = get_adapter()._get_login_attempts_cache_key(request, username=digest_response.username)
-        login_failed_rl_usage = ratelimit.consume(
-            request,
-            app='allauth.account',
-            action='login_failed',
-            key=cache_key,
-            limit_get=True
+            request.META['HTTP_AUTHORIZATION']
         )
-        if not login_failed_rl_usage:
-            raise Throttled
-
-        if self.authenticator.authenticate(request):
-            login_failed_rl_usage.rollback()
-
+        with rate_limit_login_failed(
+            request=request, username=digest_response.username
+        ) as rollback_history:
+            authenticated = self.authenticator.authenticate(request)
+            if authenticated:
+                rollback_history()
+        if authenticated:
             # If user provided correct credentials but their account is
             # disabled, return a 401
             if not request.user.is_active:
@@ -227,24 +215,23 @@ class OAuthRequestValidator(OPOAuth2Validator):
         http_request.META = oauthlib_request.headers
         return http_request
 
-    def validate_user(self, username, password, client, request: oauthlib.common.Request, *args, **kwargs):
+    def validate_user(
+        self,
+        username,
+        password,
+        client,
+        request: oauthlib.common.Request,
+        *args,
+        **kwargs
+    ):
         as_http_request: HttpRequest = self._django_request_from_oauthlib(request)
-        cache_key = get_adapter()._get_login_attempts_cache_key(
-            as_http_request, username=username
-        )
-        login_failed_rl_usage = ratelimit.consume(
-            as_http_request,
-            app='allauth.account',
-            action='login_failed',
-            key=cache_key,
-            limit_get=True,
-        )
-        if not login_failed_rl_usage:
-            raise Throttled
-        valid_user = super().validate_user(
-            username, password, client, request, *args, **kwargs
-        )
-        if valid_user:
-            login_failed_rl_usage.rollback()
+        with rate_limit_login_failed(
+            request=as_http_request, username=username
+        ) as rollback_history:
+            valid_user = super().validate_user(
+                username, password, client, request, *args, **kwargs
+            )
+            if valid_user:
+                rollback_history()
         return valid_user
 
