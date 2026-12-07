@@ -105,14 +105,14 @@ def get_login_failed_retry_after():
 
 
 @contextmanager
-def rate_limit_login_failed(request, username, limit_get=True):
+def rate_limit_login_failed(request, username):
     cache_key = get_adapter()._get_login_attempts_cache_key(request, username=username)
     login_failed_history_manager = ratelimit.consume(
         request=request,
         app='allauth.account',
         action='login_failed',
         key=cache_key,
-        limit_get=limit_get,
+        limit_get=True,
     )
     if not login_failed_history_manager:
         raise Throttled(wait=get_login_failed_retry_after())

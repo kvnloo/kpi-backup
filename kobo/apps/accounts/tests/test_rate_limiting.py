@@ -1,6 +1,6 @@
 import datetime
 import itertools
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import patch
 
 import pytest
 from allauth.account.adapter import get_adapter
@@ -20,7 +20,7 @@ from kobo.apps.accounts.mfa.tests.utils import (
 from kobo.apps.accounts.tests.rate_limit_test_configs import (
     ALL_TEST_CONFIGS,
     PASSWORD,
-    MfaRateLimitedTestConfig,
+    MfaMixin,
 )
 from kobo.apps.kobo_auth.shortcuts import User
 
@@ -83,38 +83,51 @@ class RateLimitTestCase(TestCase):
             app='allauth.account',
         )
 
+    def skip_or_initialize_test(self, test_config, change_user):
+        requires_pre_login = getattr(test_config, 'requires_pre_login', False)
+        requires_cleanup = getattr(test_config, 'requires_cleanup', False)
+        mfa = isinstance(test_config, MfaMixin)
+        if mfa or requires_pre_login:
+            if change_user:
+                pytest.skip(
+                    'Other users are not rate limited for mid-session endpoints or mfa-code failures'
+                )
+            if mfa:
+                activate_mfa_for_user(self.client, self.u1)
+            if requires_pre_login:
+                test_config.login_with_password(
+                    client=self.client,
+                    username=self.u1.username,
+                    ip=IP_1,
+                    password=PASSWORD,
+                )
+        return requires_pre_login, requires_cleanup, mfa
+
     @data(*itertools.product(ALL_TEST_CONFIGS, [True, False], [True, False]))
     @unpack
     def test_credential_authentication_is_rate_limited(
         self, TestConfig, change_user, change_ip
     ):
         test_config = TestConfig()
+        requires_pre_login, requires_cleanup, mfa = self.skip_or_initialize_test(
+            test_config, change_user
+        )
+
         current_user = self.u1
-        current_username = current_user.username
         current_ip = IP_1
-        mfa = isinstance(test_config, MfaRateLimitedTestConfig)
-        if mfa:
-            if change_user:
-                pytest.skip('Other users not rate limited for mfa code failures')
-            activate_mfa_for_user(self.client, current_user)
-            test_config.login_with_password(
-                client=self.client,
-                username=current_username,
-                ip=IP_1,
-                password=PASSWORD,
-            )
 
         # make sure the request is working normally
         response = test_config.request_with_rate_limited_credential(
             client=self.client, username=self.u1.username, ip=IP_1
         )
         test_config.assert_success(response, test_case=self)
-        if mfa:
+        if requires_pre_login or requires_cleanup:
             # start the process over again
             self.client.logout()
+        if requires_pre_login:
             test_config.login_with_password(
                 client=self.client,
-                username=current_username,
+                username=current_user.username,
                 ip=IP_1,
                 password=PASSWORD,
             )
@@ -125,63 +138,64 @@ class RateLimitTestCase(TestCase):
             self._force_initial_entry(mfa=mfa)
         with freeze_time(self.one_second_later):
             if change_user:
-                current_username = self.u2.username
+                current_user = self.u2
             if change_ip:
                 current_ip = IP_2
             response = test_config.request_with_rate_limited_credential(
-                client=self.client, username=current_username, ip=current_ip
+                client=self.client, username=current_user.username, ip=current_ip
             )
             if change_user and change_ip:
                 test_config.assert_success(response, test_case=self)
+                if requires_cleanup:
+                    self.client.logout()
             else:
                 test_config.assert_rate_limited(response)
 
         with freeze_time(self.three_minutes_later):
             response = test_config.request_with_rate_limited_credential(
-                client=self.client, username=current_username, ip=current_ip
+                client=self.client, username=current_user.username, ip=current_ip
             )
             test_config.assert_success(response, test_case=self)
 
     @override_settings(ACCOUNT_RATE_LIMITS={'login_failed': '1/2m/ip,1/2m/key'})
-    @data(*ALL_TEST_CONFIGS)
-    def test_failed_authentication_consumes_rate(self, TestConfig):
-        user = self.u1
+    @data(*itertools.product(ALL_TEST_CONFIGS, [True, False], [True, False]))
+    @unpack
+    def test_failed_authentication_consumes_rate(
+        self, TestConfig, change_ip, change_user
+    ):
         test_config = TestConfig()
-        mfa = isinstance(test_config, MfaRateLimitedTestConfig)
-        if mfa:
-            activate_mfa_for_user(self.client, user)
-            test_config.login_with_password(
-                client=self.client, username=user.username, ip=IP_1, password=PASSWORD
+        requires_pre_login, requires_cleanup, mfa = self.skip_or_initialize_test(
+            test_config, change_user
+        )
+
+        current_user = self.u1
+        current_ip = IP_1
+
+        with freeze_time(self.now):
+            response = test_config.request_with_rate_limited_credential(
+                client=self.client,
+                username=current_user.username,
+                ip=IP_1,
+                use_correct_credential=False,
             )
-        now = timezone.now()
-        mock_usage = Mock()
-        mock_rollback = Mock()
-        mock_usage.rollback = mock_rollback
-        with patch(
-            'kobo.apps.accounts.throttling.ratelimit._consume_single_rate',
-            return_value=mock_usage,
-        ) as patched_consume:
-            with freeze_time(now):
-                response = test_config.request_with_rate_limited_credential(
-                    client=self.client,
-                    username=user.username,
-                    ip=IP_1,
-                    use_correct_credential=False,
-                )
-                test_config.assert_credential_failure(response)
-        rates_to_check = [
-            ratelimit.Rate(amount=1, duration=120.0, per='key'),
-            ratelimit.Rate(amount=1, duration=120.0, per='ip'),
-        ]
-        for rate in rates_to_check:
-            patched_consume.assert_any_call(
-                ANY,
-                app='allauth.account',
+            test_config.assert_credential_failure(response)
+        with freeze_time(self.one_second_later):
+            if change_user:
+                current_user = self.u2
+            if change_ip:
+                current_ip = IP_2
+            request = RequestFactory(REMOTE_ADDR=current_ip).get('/')
+            cache_key = self._get_allauth_cache_key(
+                request=request, user=current_user, mfa=mfa
+            )
+            usage = ratelimit.consume(
+                request=request,
                 action='login_failed',
-                key=self._get_allauth_cache_key(user=user, mfa=mfa),
-                user=None,
-                dry_run=False,
-                raise_exception=ANY,
-                rate=rate,
+                key=cache_key,
+                limit_get=True,
+                app='allauth.account',
             )
-        mock_rollback.assert_not_called()
+            if change_ip and change_user:
+                assert usage is not None
+            else:
+                assert usage is None
