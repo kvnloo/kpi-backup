@@ -1,24 +1,40 @@
 import base64
+from dataclasses import dataclass
 from typing import Protocol
 
-from allauth.account.adapter import get_adapter
-from django.conf import settings
 from django.urls import reverse
 from django_digest.test import Client as DigestClient
 from oauth2_provider.models import Application
 from requests import Response
 from rest_framework import status
-from rest_framework.authtoken.models import Token
 
-from kobo.apps.accounts.mfa.tests.utils import get_mfa_code_for_user
+from kobo.apps.accounts.tests.mixins import (
+    PASSWORD,
+    AllauthMfaMixin,
+    HeadlessLoginMixin,
+    KpiRestEndpointMixin,
+    RestEndpointMixin,
+    TemplatedLoginMixin,
+)
 from kobo.apps.kobo_auth.shortcuts import User
 from kobo.apps.openrosa.apps.main.models import UserProfile
 
-PASSWORD = 'a-Sufficiently-Long-Passphrase-42'
+
+@dataclass(frozen=True)
+class RateLimitedTestBooleanConfigs:
+    headless: bool = True
+    requires_cleanup: bool = (
+        False  # for endpoints that raise 409s if done twice in a row
+    )
+    requires_pre_login: bool = (
+        False  # for mid-session endpoints that check password or mfa code
+    )
+    mfa: bool = False
 
 
 # don't use abstract classes since we fill in a lot of required methods with mixins
 class BaseRateLimitedTestConfig(Protocol):
+    boolean_configs: RateLimitedTestBooleanConfigs
     def assert_credential_failure(self, response): ...
     def assert_rate_limited(self, response): ...
     def assert_success(self, response, **kwargs): ...
@@ -28,162 +44,9 @@ class BaseRateLimitedTestConfig(Protocol):
     ) -> Response: ...
 
 
-# General mixins
-
-
-class HeadlessMixin:
-    json_only = True
-
-    def assert_success(self, response, **kwargs):
-        assert response.status_code in [status.HTTP_200_OK, status.HTTP_201_CREATED]
-
-
-class MfaMixin:
-    def get_mfa_code(self, username, correct=True):
-        mfa_code = get_mfa_code_for_user(User.objects.get(username=username))
-        if not correct:
-            mfa_code = str(int(mfa_code) + 1)
-        return mfa_code
-
-
-# for endpoints that raise 409s if done twice in a row
-class RequiresCleanupMixin:
-    requires_cleanup = True
-
-
-# for mid-session endpoints that check password or mfa code
-class RequiresPreLoginMixin:
-    requires_pre_login = True
-
-
-class Returns429Mixin:
-    def assert_rate_limited(self, response):
-        assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
-
-
-# Endpoint-specific mixins
-
-
-class AllauthMfaMixin(MfaMixin):
-    def request_with_rate_limited_credential(
-        self, client, username, ip, use_correct_credential=True
-    ):
-        mfa_code = self.get_mfa_code(username, correct=use_correct_credential)
-        request_kwargs = {
-            'path': reverse(self.url_name),
-            'data': {'code': mfa_code},
-            'REMOTE_ADDR': ip,
-        }
-        if isinstance(self, HeadlessMixin):
-            request_kwargs['content_type'] = 'application/json'
-        return client.post(**request_kwargs)
-
-
-class AddEmailAddressMixin:
-    stateless: bool = False
-
-    def login_with_password(self, client, username, ip, password):
-        client.force_login(User.objects.get(username=username))
-
-    def make_request(self, client, username, ip, use_correct_credential=True):
-        mfa = isinstance(self, MfaMixin)
-        request_data = {
-            'email': 'new@example.com',
-            'current_password': (
-                PASSWORD if (mfa or use_correct_credential) else f'{PASSWORD}bad'
-            ),
-        }
-        if mfa:
-            request_data['mfa_code'] = self.get_mfa_code(
-                username, correct=use_correct_credential
-            )
-        request_kwargs = {
-            'path': reverse('emailaddress-list'),
-            'data': request_data,
-            'content_type': 'application/json',
-            'REMOTE_ADDR': ip,
-        }
-        if self.stateless:
-            user = User.objects.get(username=username)
-            token, _ = Token.objects.get_or_create(user=user)
-            request_kwargs['HTTP_AUTHORIZATION'] = f'Token {token.key}'
-
-        return client.post(**request_kwargs)
-
-
-class ChangePasswordMixin:
-    stateless: bool = False
-
-    def login_with_password(self, client, username, ip, password):
-        client.force_login(User.objects.get(username=username))
-
-    def make_request(self, client, username, ip, use_correct_credential=True):
-        user = User.objects.get(username=username)
-        mfa = isinstance(self, MfaMixin)
-        request_data = {
-            'new_password': PASSWORD,
-            'current_password': (
-                PASSWORD if (mfa or use_correct_credential) else f'{PASSWORD}bad'
-            ),
-        }
-        if mfa:
-            request_data['mfa_code'] = self.get_mfa_code(
-                username, correct=use_correct_credential
-            )
-        request_kwargs = {
-            'path': reverse('currentuser-detail'),
-            'data': request_data,
-            'content_type': 'application/json',
-            'REMOTE_ADDR': ip,
-        }
-        if self.stateless:
-            token, _ = Token.objects.get_or_create(user=user)
-            request_kwargs['HTTP_AUTHORIZATION'] = f'Token {token.key}'
-        return client.patch(**request_kwargs)
-
-
-class HeadlessLoginMixin(HeadlessMixin):
-    def assert_failure(self, response, allauth_error_code):
-        assert response.status_code == 400
-        assert response.json()['errors'][0]['code'] == allauth_error_code
-
-    def assert_rate_limited(self, response):
-        self.assert_failure(response, 'too_many_login_attempts')
-
-    def login_with_password(self, client, username, ip, password):
-        return client.post(
-            reverse('headless:browser:account:login'),
-            data={'username': username, 'password': password},
-            REMOTE_ADDR=ip,
-            content_type='application/json',
-        )
-
-
-class TemplatedLoginMixin:
-
-    def assert_failure(self, response, field, allauth_error_code):
-        form = response.context_data['form']
-        assert not form.is_valid()
-        errors = form.errors
-        error_message = get_adapter().error_messages[allauth_error_code]
-        assert errors[field] == [error_message]
-
-    def assert_success(self, response, **kwargs):
-        test_case = kwargs.pop('test_case')
-        test_case.assertRedirects(
-            response=response, expected_url=reverse(settings.LOGIN_REDIRECT_URL)
-        )
-
-    def login_with_password(self, client, username, ip, password):
-        return client.post(
-            reverse('kobo_login'),
-            data={'login': username, 'password': password},
-            REMOTE_ADDR=ip,
-        )
-
-
-# Actual configs start here
-class BasicAuthTestConfig(HeadlessMixin, Returns429Mixin):
+# Authentication classes that use passwords: basic, digest, oauth
+class BasicAuthTestConfig(RestEndpointMixin):
+    boolean_configs = RateLimitedTestBooleanConfigs()
 
     def assert_credential_failure(self, response):
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
@@ -202,7 +65,9 @@ class BasicAuthTestConfig(HeadlessMixin, Returns429Mixin):
         )
 
 
-class DigestAuthTestConfig(HeadlessMixin, Returns429Mixin):
+class DigestAuthTestConfig(RestEndpointMixin):
+    boolean_configs = RateLimitedTestBooleanConfigs()
+
     def assert_credential_failure(self, response):
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
 
@@ -217,7 +82,9 @@ class DigestAuthTestConfig(HeadlessMixin, Returns429Mixin):
         return client.get(reverse('form-list'), REMOTE_ADDR=ip)
 
 
-class Oauth2TestConfig(HeadlessMixin, Returns429Mixin):
+class Oauth2TestConfig(RestEndpointMixin):
+    boolean_configs = RateLimitedTestBooleanConfigs()
+
     def assert_credential_failure(self, response):
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         response_data = response.json()
@@ -253,7 +120,10 @@ class Oauth2TestConfig(HeadlessMixin, Returns429Mixin):
         )
 
 
+# Login flows. Templated or headless, with or without mfa
 class TemplatedLoginTestConfig(TemplatedLoginMixin):
+    boolean_configs = RateLimitedTestBooleanConfigs(headless=False)
+
     def assert_credential_failure(self, response):
         self.assert_failure(response, '__all__', 'username_password_mismatch')
 
@@ -268,7 +138,7 @@ class TemplatedLoginTestConfig(TemplatedLoginMixin):
 
 
 class HeadlessLoginTestConfig(HeadlessLoginMixin):
-    requires_cleanup = True
+    boolean_configs = RateLimitedTestBooleanConfigs(requires_cleanup=True)
 
     def assert_credential_failure(self, response):
         self.assert_failure(response, 'username_password_mismatch')
@@ -280,19 +150,18 @@ class HeadlessLoginTestConfig(HeadlessLoginMixin):
         return self.login_with_password(client, username, ip, password)
 
 
-class HeadlessLoginWithMfaTestConfig(
-    AllauthMfaMixin, HeadlessLoginMixin, RequiresPreLoginMixin
-):
+class HeadlessLoginWithMfaTestConfig(AllauthMfaMixin, HeadlessLoginMixin):
+    boolean_configs = RateLimitedTestBooleanConfigs(requires_pre_login=True, mfa=True)
     url_name = 'headless:browser:mfa:authenticate'
-    headless = True
 
     def assert_credential_failure(self, response):
         self.assert_failure(response, 'incorrect_code')
 
 
-class TemplatedLoginWithMfaTestConfig(
-    AllauthMfaMixin, TemplatedLoginMixin, RequiresPreLoginMixin
-):
+class TemplatedLoginWithMfaTestConfig(AllauthMfaMixin, TemplatedLoginMixin):
+    boolean_configs = RateLimitedTestBooleanConfigs(
+        requires_pre_login=True, mfa=True, headless=False
+    )
     url_name = 'mfa_authenticate'
 
     def assert_credential_failure(self, response):
@@ -302,63 +171,39 @@ class TemplatedLoginWithMfaTestConfig(
         self.assert_failure(response, 'code', 'too_many_login_attempts')
 
 
-class ChangePasswordTestConfig(ChangePasswordMixin, HeadlessMixin, Returns429Mixin):
-    stateless = True
-
-    def assert_credential_failure(self, response):
-        assert response.status_code == status.HTTP_400_BAD_REQUEST
-        assert response.json()['current_password'] == ['Incorrect current password.']
-
-    def assert_rate_limited(self, response):
-        assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
-
-    def request_with_rate_limited_credential(
-        self, client, username, ip, use_correct_credential=True
-    ) -> Response:
-        return self.make_request(client, username, ip, use_correct_credential)
+# additional flows that require credentials:
+# adding emails, changing passwords, regenerating codes
+class ChangePasswordTestConfig(KpiRestEndpointMixin):
+    boolean_configs = RateLimitedTestBooleanConfigs()
+    url = reverse('currentuser-detail')
+    default_request_data = {'new_password': PASSWORD}
+    use_patch = True
 
 
-class ChangePasswordMfaUserTestConfig(
-    ChangePasswordMixin, HeadlessMixin, MfaMixin, Returns429Mixin
-):
-    stateless = True
-
-    def assert_credential_failure(self, response):
-        assert response.status_code == status.HTTP_400_BAD_REQUEST
-        assert response.json()['mfa_code'] == ['Invalid code.']
-
-    def request_with_rate_limited_credential(
-        self, client, username, ip, use_correct_credential=True
-    ) -> Response:
-        return self.make_request(client, username, ip, use_correct_credential)
+class ChangePasswordMfaUserTestConfig(KpiRestEndpointMixin):
+    boolean_configs = RateLimitedTestBooleanConfigs(mfa=True)
+    url = reverse('currentuser-detail')
+    default_request_data = {'new_password': PASSWORD}
+    use_patch = True
 
 
-class AddEmailTestConfig(AddEmailAddressMixin, HeadlessMixin, Returns429Mixin):
-    stateless = True
-
-    def assert_credential_failure(self, response):
-        assert response.status_code == status.HTTP_400_BAD_REQUEST
-        assert response.json()['current_password'] == 'Incorrect current password.'
-
-    def request_with_rate_limited_credential(
-        self, client, username, ip, use_correct_credential=True
-    ) -> Response:
-        return self.make_request(client, username, ip, use_correct_credential)
+class AddEmailTestConfig(KpiRestEndpointMixin):
+    boolean_configs = RateLimitedTestBooleanConfigs()
+    url = reverse('emailaddress-list')
+    default_request_data = {'email': 'new@example.com'}
 
 
-class AddEmailMfaUserTestConfig(
-    AddEmailAddressMixin, HeadlessMixin, MfaMixin, Returns429Mixin
-):
-    stateless = True
+class AddEmailMfaUserTestConfig(KpiRestEndpointMixin):
+    boolean_configs = RateLimitedTestBooleanConfigs(mfa=True)
+    url = reverse('emailaddress-list')
+    default_request_data = {'email': 'new@example.com'}
 
-    def assert_credential_failure(self, response):
-        assert response.status_code == status.HTTP_400_BAD_REQUEST
-        assert response.json()['mfa_code'] == 'Invalid code.'
 
-    def request_with_rate_limited_credential(
-        self, client, username, ip, use_correct_credential=True
-    ) -> Response:
-        return self.make_request(client, username, ip, use_correct_credential)
+class RegenerateCodesTestConfig(KpiRestEndpointMixin):
+    boolean_configs = RateLimitedTestBooleanConfigs(mfa=True)
+    url = reverse('mfa-regenerate', args=['app'])
+    default_request_data = {'email': 'new@example.com'}
+    mfa_code_key = 'code'
 
 
 ALL_TEST_CONFIGS = [
@@ -373,4 +218,5 @@ ALL_TEST_CONFIGS = [
     ChangePasswordMfaUserTestConfig,
     AddEmailTestConfig,
     AddEmailMfaUserTestConfig,
+    RegenerateCodesTestConfig,
 ]

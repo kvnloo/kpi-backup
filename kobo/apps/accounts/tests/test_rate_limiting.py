@@ -20,7 +20,6 @@ from kobo.apps.accounts.mfa.tests.utils import (
 from kobo.apps.accounts.tests.rate_limit_test_configs import (
     ALL_TEST_CONFIGS,
     PASSWORD,
-    MfaMixin,
 )
 from kobo.apps.kobo_auth.shortcuts import User
 
@@ -84,9 +83,9 @@ class RateLimitTestCase(TestCase):
         )
 
     def skip_or_initialize_test(self, test_config, change_user):
-        requires_pre_login = getattr(test_config, 'requires_pre_login', False)
-        requires_cleanup = getattr(test_config, 'requires_cleanup', False)
-        mfa = isinstance(test_config, MfaMixin)
+        requires_pre_login = test_config.boolean_configs.requires_pre_login
+        requires_cleanup = test_config.boolean_configs.requires_cleanup
+        mfa = test_config.boolean_configs.mfa
         if mfa or requires_pre_login:
             if change_user:
                 pytest.skip(
