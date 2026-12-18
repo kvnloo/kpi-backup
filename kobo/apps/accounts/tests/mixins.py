@@ -57,7 +57,7 @@ class AllauthMfaMixin:
             'data': {'code': mfa_code},
             'REMOTE_ADDR': ip,
         }
-        if self.boolean_configs.headless:
+        if self.simple_configs.headless:
             request_kwargs['content_type'] = 'application/json'
         return client.post(**request_kwargs)
 
@@ -130,13 +130,13 @@ class KpiRestEndpointMixin(RestEndpointMixin):
     def assert_credential_failure(self, response):
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         response_key = (
-            self.mfa_code_key if self.boolean_configs.mfa else 'current_password'
+            self.mfa_code_key if self.simple_configs.mfa else 'current_password'
         )
         response_value = response.json()[response_key]
         # sometimes errors get nested in lists, sometimes they dont, we dont really care
         if isinstance(response_value, list):
             response_value = response_value[0]
-        if self.boolean_configs.mfa:
+        if self.simple_configs.mfa:
             assert 'invalid code' in response_value.lower()
         else:
             assert response_value == 'Incorrect current password.'
@@ -148,7 +148,7 @@ class KpiRestEndpointMixin(RestEndpointMixin):
         self, client, username, ip, valid_creds=True, bad_data=False
     ):
         base_data = self.bad_request_data if bad_data else self.default_request_data
-        mfa = self.boolean_configs.mfa
+        mfa = self.simple_configs.mfa
         request_data = {
             **base_data,
             'current_password': (
